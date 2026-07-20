@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-fancontrol
-PKG_VERSION:=3.0.0
+PKG_VERSION:=1.0
 PKG_RELEASE:=1
 
 LUCI_TITLE:=LuCI fan control and hardware monitor for Cyber 3588 AIB
