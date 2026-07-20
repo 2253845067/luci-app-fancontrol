@@ -1,0 +1,23 @@
+# 风扇控制配置 - Cyber 3588 AIB
+# control_backend=dts: DTS/内核 pwm_fan 自动控制风扇，网页只读显示温度和转速。
+# control_backend=raw: 脚本接管控制，卸载 pwm_fan 后直接控制 sysfs PWM。
+control_backend=dts
+mode=auto
+target_temp=55
+min_speed=20
+max_speed=100
+
+# PWM 参数 (sysfs duty_cycle 单位为纳秒)
+pwm_period=50000
+
+# 可选: 手动指定 CPU 温度节点，例如 /sys/class/thermal/thermal_zone1/temp
+# cpu_temp_path=/sys/class/thermal/thermal_zone1/temp
+
+# PID参数设置
+kp=5.0
+ki=0.1
+kd=1.0
+cycle=10
+
+# 风扇反转 (1=百分比越高转速越小, 0=正常)
+fan_invert=1

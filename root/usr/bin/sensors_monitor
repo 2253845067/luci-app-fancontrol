@@ -1,0 +1,248 @@
+#!/bin/sh
+
+PWM_PATH="/sys/class/pwm/pwmchip0/pwm0"
+
+# 从 hwmon 设备名查找对应路径
+find_hwmon_by_name() {
+    for h in /sys/class/hwmon/hwmon*; do
+        name=$(cat "$h/name" 2>/dev/null)
+        if [ "$name" = "$1" ]; then
+            echo "$h"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 提取纯数字温度值（去除°C等单位后缀）
+extract_temp() {
+    echo "$1" | grep -oE '[0-9]+' | head -1
+}
+
+read_temp_file() {
+    temp_raw=$(cat "$1" 2>/dev/null)
+    temp_val=$(extract_temp "$temp_raw")
+
+    if [ -n "$temp_val" ] && [ "$temp_val" -gt 0 ] 2>/dev/null; then
+        # Linux thermal/hwmon normally reports millidegrees, but some boards use Celsius.
+        if [ "$temp_val" -gt 1000 ]; then
+            temp_val=$((temp_val/1000))
+        fi
+
+        if [ "$temp_val" -gt 0 ] && [ "$temp_val" -lt 130 ] 2>/dev/null; then
+            echo "$temp_val"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+get_cpu_temp() {
+    cpu_best=""
+
+    if [ -f "/etc/fan_config" ]; then
+        cpu_temp_path=$(grep "^cpu_temp_path=" /etc/fan_config | cut -d'=' -f2-)
+        if [ -n "$cpu_temp_path" ] && [ -f "$cpu_temp_path" ]; then
+            cpu_val=$(read_temp_file "$cpu_temp_path")
+            if [ -n "$cpu_val" ]; then
+                echo "$cpu_val"
+                return 0
+            fi
+        fi
+    fi
+
+    # RK3588/OpenWrt builds may expose CPU/SOC temperature under different zone indexes.
+    for path in /sys/class/thermal/thermal_zone*/temp /sys/devices/virtual/thermal/thermal_zone*/temp; do
+        [ -f "$path" ] || continue
+        zone_dir=${path%/temp}
+        zone_type=$(cat "$zone_dir/type" 2>/dev/null)
+        case "$zone_type" in
+            *cpu*|*CPU*|*soc*|*SOC*|*cluster*|*Cluster*)
+                cpu_val=$(read_temp_file "$path")
+                if [ -n "$cpu_val" ] && { [ -z "$cpu_best" ] || [ "$cpu_val" -gt "$cpu_best" ] 2>/dev/null; }; then
+                    cpu_best=$cpu_val
+                fi
+                ;;
+        esac
+    done
+
+    if [ -n "$cpu_best" ]; then
+        echo "$cpu_best"
+        return 0
+    fi
+
+    # Some kernels only publish CPU/SOC temperature through hwmon.
+    for h in /sys/class/hwmon/hwmon*; do
+        [ -d "$h" ] || continue
+        name=$(cat "$h/name" 2>/dev/null)
+        case "$name" in
+            *cpu*|*CPU*|*soc*|*SOC*|*rockchip*|*Rockchip*|*scmi*|*SCMI*|*thermal*|*Thermal*)
+                for path in "$h"/temp*_input; do
+                    [ -f "$path" ] || continue
+                    cpu_val=$(read_temp_file "$path")
+                    if [ -n "$cpu_val" ] && { [ -z "$cpu_best" ] || [ "$cpu_val" -gt "$cpu_best" ] 2>/dev/null; }; then
+                        cpu_best=$cpu_val
+                    fi
+                done
+                ;;
+        esac
+    done
+
+    if [ -n "$cpu_best" ]; then
+        echo "$cpu_best"
+        return 0
+    fi
+
+    # Last resort: use the highest sane thermal zone instead of showing N/A.
+    for path in /sys/class/thermal/thermal_zone*/temp /sys/devices/virtual/thermal/thermal_zone*/temp; do
+        [ -f "$path" ] || continue
+        cpu_val=$(read_temp_file "$path")
+        if [ -n "$cpu_val" ] && { [ -z "$cpu_best" ] || [ "$cpu_val" -gt "$cpu_best" ] 2>/dev/null; }; then
+            cpu_best=$cpu_val
+        fi
+    done
+
+    [ -n "$cpu_best" ] && echo "$cpu_best"
+}
+
+# 采集数据并转换为JSON格式
+{
+  echo "{"
+
+  # CPU温度 - 自动发现 thermal/hwmon 节点
+  cpu_temp=$(get_cpu_temp)
+  [ -n "$cpu_temp" ] && echo "\"cpu_temp\": \"$cpu_temp\"," || echo "\"cpu_temp\": \"N/A\","
+
+  # 5GHz WiFi温度 (mt7915_phy0 = hwmon2)
+  wifi5_hwmon=$(find_hwmon_by_name "mt7915_phy0")
+  if [ -n "$wifi5_hwmon" ]; then
+      wifi5_raw=$(cat "$wifi5_hwmon/temp1_input" 2>/dev/null)
+      [ -n "$wifi5_raw" ] && wifi5_temp=$((wifi5_raw/1000)) || wifi5_temp="N/A"
+  else
+      wifi5_temp="N/A"
+  fi
+  echo "\"wifi5_temp\": \"$wifi5_temp\","
+
+  # 2.4GHz WiFi温度 (mt7915_phy1 = hwmon3)
+  wifi2_hwmon=$(find_hwmon_by_name "mt7915_phy1")
+  if [ -n "$wifi2_hwmon" ]; then
+      wifi2_raw=$(cat "$wifi2_hwmon/temp1_input" 2>/dev/null)
+      [ -n "$wifi2_raw" ] && wifi2_temp=$((wifi2_raw/1000)) || wifi2_temp="N/A"
+  else
+      wifi2_temp="N/A"
+  fi
+  echo "\"wifi2_temp\": \"$wifi2_temp\","
+
+  # SSD/eMMC温度 - 尝试NVMe和eMMC
+  ssd_temp=""
+  if [ -e /dev/nvme0 ]; then
+      ssd_temp=$(smartctl -A /dev/nvme0 2>/dev/null | awk '/Temperature:/ {print $2}')
+  elif [ -e /dev/mmcblk0 ]; then
+      ssd_temp=$(smartctl -d sat -A /dev/mmcblk0 2>/dev/null | awk '/Temperature:/ {print $2}')
+  fi
+  [ -n "$ssd_temp" ] || ssd_temp="N/A"
+  echo "\"ssd_temp\": \"$ssd_temp\","
+
+  # 5G模组温度 - 提取纯数字
+  modem_raw=$(/usr/libexec/rpcd/modem_ctrl call info 2>/dev/null | \
+              grep -A1 '"key": "temperature"' | \
+              grep '"value":' | \
+              cut -d'"' -f4)
+  modem_temp=$(extract_temp "$modem_raw")
+  [ -n "$modem_temp" ] || modem_temp="N/A"
+  echo "\"modem_temp\": \"$modem_temp\","
+
+  # 计算最高温度（只比较有效数字）
+  max_temp=0
+  for temp in "$cpu_temp" "$wifi5_temp" "$wifi2_temp" "$ssd_temp" "$modem_temp"; do
+    if [ "$temp" != "N/A" ] && [ -n "$temp" ] && [ "$temp" -gt "$max_temp" ] 2>/dev/null; then
+      max_temp=$temp
+    fi
+  done
+  echo "\"max_temp\": \"$max_temp\","
+
+  # 风扇控制后端:
+  #   dts: DTS/内核 pwm_fan 根据 thermal trip 自动控制
+  #   raw: 卸载 pwm_fan，改由脚本直接控制 sysfs PWM
+  control_backend="dts"
+  pwm_period=50000
+  fan_invert=0
+  if [ -f "/etc/fan_config" ]; then
+    cfg_backend=$(grep "^control_backend=" /etc/fan_config | cut -d'=' -f2)
+    [ -n "$cfg_backend" ] && control_backend=$cfg_backend
+    cfg_period=$(grep "^pwm_period=" /etc/fan_config | cut -d'=' -f2)
+    [ -n "$cfg_period" ] && pwm_period=$cfg_period
+    cfg_invert=$(grep "^fan_invert=" /etc/fan_config | cut -d'=' -f2)
+    [ -n "$cfg_invert" ] && fan_invert=$cfg_invert
+  fi
+
+  fan_percent=0
+  fan_rpm=0
+  fan_cooling_state="N/A"
+  pwm_fan_loaded=0
+  raw_pwm_available=0
+
+  if lsmod | grep -q "^pwm_fan"; then
+    pwm_fan_loaded=1
+  fi
+  [ -d "$PWM_PATH" ] && raw_pwm_available=1
+
+  if [ "$control_backend" = "raw" ]; then
+    fan_duty=$(cat "$PWM_PATH/duty_cycle" 2>/dev/null)
+    if [ -n "$fan_duty" ] && [ "$fan_duty" -ge 0 ] 2>/dev/null; then
+      if [ "$fan_invert" = "1" ]; then
+        fan_percent=$(( 100 - ((fan_duty * 100) / pwm_period) ))
+      else
+        fan_percent=$(( (fan_duty * 100) / pwm_period ))
+      fi
+    fi
+  else
+    pwmfan_hwmon=$(find_hwmon_by_name "pwmfan")
+    if [ -n "$pwmfan_hwmon" ]; then
+      fan_pwm=$(cat "$pwmfan_hwmon/pwm1" 2>/dev/null)
+      fan_rpm=$(cat "$pwmfan_hwmon/fan1_input" 2>/dev/null)
+      [ -n "$fan_rpm" ] || fan_rpm=0
+      if [ -n "$fan_pwm" ] && [ "$fan_pwm" -ge 0 ] 2>/dev/null; then
+        fan_percent=$(( (fan_pwm * 100) / 255 ))
+      fi
+    fi
+
+    for cdev in /sys/class/thermal/cooling_device*; do
+      [ -d "$cdev" ] || continue
+      ctype=$(cat "$cdev/type" 2>/dev/null)
+      if [ "$ctype" = "pwm-fan" ]; then
+        fan_cooling_state=$(cat "$cdev/cur_state" 2>/dev/null)
+        [ -n "$fan_cooling_state" ] || fan_cooling_state="N/A"
+        break
+      fi
+    done
+  fi
+
+  echo "\"fan_percent\": \"$fan_percent\","
+  echo "\"fan_rpm\": \"$fan_rpm\","
+  echo "\"fan_cooling_state\": \"$fan_cooling_state\","
+  echo "\"control_backend\": \"$control_backend\","
+  echo "\"pwm_fan_loaded\": \"$pwm_fan_loaded\","
+  echo "\"raw_pwm_available\": \"$raw_pwm_available\","
+
+  # 添加风扇配置信息
+  if [ -f "/etc/fan_config" ]; then
+    source /etc/fan_config
+    echo "\"fan_target_temp\": \"$target_temp\","
+    echo "\"fan_mode\": \"$mode\","
+    echo "\"kp\": \"$kp\","
+    echo "\"ki\": \"$ki\","
+    echo "\"kd\": \"$kd\","
+    echo "\"cycle\": \"$cycle\""
+  else
+    echo "\"fan_target_temp\": \"55\","
+    echo "\"fan_mode\": \"auto\","
+    echo "\"kp\": \"5.0\","
+    echo "\"ki\": \"0.1\","
+    echo "\"kd\": \"1.0\","
+    echo "\"cycle\": \"10\""
+  fi
+
+  echo "}"
+} | tr -d '\n'

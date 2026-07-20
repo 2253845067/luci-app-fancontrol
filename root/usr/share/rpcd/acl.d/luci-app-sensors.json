@@ -1,0 +1,21 @@
+{
+	"luci-app-sensors": {
+		"description": "Grant access for hardware monitoring and fan control",
+		"read": {
+			"file": {
+				"/usr/bin/sensors_monitor": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec", "stat" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/bin/set_fan_speed": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ]
+			}
+		}
+	}
+}

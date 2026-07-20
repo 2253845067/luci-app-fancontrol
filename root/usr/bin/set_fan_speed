@@ -1,0 +1,55 @@
+#!/bin/sh
+
+# 检查参数
+if [ -z "$1" ]; then
+  echo "Usage: $0 <percentage>"
+  exit 1
+fi
+
+percent=$1
+# 严格数字检查
+if ! echo "$percent" | grep -qE '^[-+]?[0-9]+$'; then
+  echo "Error: Percentage must be a number"
+  exit 1
+fi
+if [ "$percent" -lt 0 ] || [ "$percent" -gt 100 ]; then
+  echo "Error: Percentage must be between 0 and 100"
+  exit 1
+fi
+
+# 从配置文件读取 PWM period 和反转设置
+pwm_period=50000
+fan_invert=0
+control_backend="dts"
+if [ -f "/etc/fan_config" ]; then
+    cfg_backend=$(grep "^control_backend=" /etc/fan_config | cut -d'=' -f2)
+    [ -n "$cfg_backend" ] && control_backend=$cfg_backend
+    cfg_period=$(grep "^pwm_period=" /etc/fan_config | cut -d'=' -f2)
+    [ -n "$cfg_period" ] && pwm_period=$cfg_period
+    cfg_invert=$(grep "^fan_invert=" /etc/fan_config | cut -d'=' -f2)
+    [ -n "$cfg_invert" ] && fan_invert=$cfg_invert
+fi
+
+if [ "$control_backend" != "raw" ]; then
+  echo "Error: 当前是 DTS 内核控制模式，请先切换到脚本接管控制模式。"
+  exit 1
+fi
+
+# 将百分比转换为 duty_cycle (纳秒)
+# fan_invert=1 时反转: 100% -> duty_cycle=0 (最大转速), 0% -> duty_cycle=period (最小转速)
+if [ "$fan_invert" = "1" ]; then
+  duty_cycle=$(( pwm_period - (percent * pwm_period / 100) ))
+else
+  duty_cycle=$(( percent * pwm_period / 100 ))
+fi
+
+# PWM sysfs 路径
+PWM_PATH="/sys/class/pwm/pwmchip0/pwm0"
+
+if [ -d "$PWM_PATH" ] && [ -w "$PWM_PATH/duty_cycle" ]; then
+  echo $duty_cycle > "$PWM_PATH/duty_cycle"
+  echo "Fan speed set to $percent% (duty_cycle: $duty_cycle ns)"
+else
+  echo "Error: PWM sysfs path not found or not writable"
+  exit 1
+fi

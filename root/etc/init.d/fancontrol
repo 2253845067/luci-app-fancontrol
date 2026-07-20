@@ -1,0 +1,81 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+
+PWM_CHIP="/sys/class/pwm/pwmchip0"
+PWM_PATH="${PWM_CHIP}/pwm0"
+PWM_PERIOD=50000
+
+kill_fan_control() {
+    for pid in $(ps | grep "/usr/bin/fan_control" | grep -v grep | awk '{print $1}'); do
+        kill $pid 2>/dev/null
+    done
+}
+
+get_backend() {
+    backend="dts"
+    if [ -f "/etc/fan_config" ]; then
+        cfg_backend=$(grep "^control_backend=" /etc/fan_config | cut -d'=' -f2)
+        [ -n "$cfg_backend" ] && backend=$cfg_backend
+    fi
+    echo "$backend"
+}
+
+start() {
+    backend=$(get_backend)
+    echo "Starting fan control service (backend: $backend)"
+
+    kill_fan_control
+
+    if [ "$backend" != "raw" ]; then
+        # DTS内核控制: 保留 pwm_fan，由 thermal cooling maps 自动调速。
+        if [ -d "$PWM_PATH" ]; then
+            echo 0 > "$PWM_PATH/enable" 2>/dev/null
+            echo 0 > "$PWM_CHIP/unexport" 2>/dev/null
+        fi
+        modprobe pwm_fan 2>/dev/null
+        return 0
+    fi
+
+    # 脚本接管控制: 卸载 pwm_fan 内核模块，释放 PWM 控制权。
+    rmmod pwm_fan 2>/dev/null
+    sleep 1
+
+    # 设置脚本接管后的 sysfs PWM
+    if [ ! -d "$PWM_PATH" ]; then
+        echo 0 > "$PWM_CHIP/export"
+        sleep 1
+    fi
+
+    if [ -d "$PWM_PATH" ]; then
+        echo 0 > "$PWM_PATH/enable" 2>/dev/null
+        echo $PWM_PERIOD > "$PWM_PATH/period"
+        echo 0 > "$PWM_PATH/duty_cycle"
+        echo normal > "$PWM_PATH/polarity"
+        echo 1 > "$PWM_PATH/enable"
+    else
+        echo "ERROR: PWM path $PWM_PATH not available"
+        return 1
+    fi
+
+    # 启动 PID 温控守护进程
+    /usr/bin/fan_control >/tmp/fan_control.log 2>&1 &
+}
+
+stop() {
+    echo "Stopping fan control service"
+    # 兼容无 pkill 的系统：用 ps + kill 替代
+    kill_fan_control
+
+    # 禁用 PWM 输出 (风扇停转)
+    if [ -d "$PWM_PATH" ]; then
+        echo 0 > "$PWM_PATH/enable" 2>/dev/null
+    fi
+}
+
+restart() {
+    stop
+    sleep 1
+    start
+}
